@@ -41,14 +41,16 @@ func main() {
         http.HandleFunc("/", handleIndex)
         http.HandleFunc("/verify", handleVerify)
 
-        // Get port from environment variable or use default
-        port := os.Getenv("PORT")
-        if port == "" {
-                port = "5000"
+        // Use port 8080 to avoid conflict with Flask
+        port := "8080"
+        
+        // Check for environment variable override
+        if envPort := os.Getenv("GO_PORT"); envPort != "" {
+                port = envPort
         }
 
         // Start the server
-        fmt.Printf("Server running on http://0.0.0.0:%s\n", port)
+        fmt.Printf("Go server running on http://0.0.0.0:%s\n", port)
         if err := http.ListenAndServe(fmt.Sprintf("0.0.0.0:%s", port), nil); err != nil {
                 log.Fatal("ListenAndServe: ", err)
         }

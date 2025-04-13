@@ -1,61 +1,91 @@
 import os
 import subprocess
-import json
-from flask import Flask, render_template, request, jsonify
+import signal
+import atexit
+import requests
+from flask import Flask, request, Response, render_template, jsonify, redirect, stream_with_context
 
-# Create the Flask app
-app = Flask(__name__)
+# Create a Flask app that proxies to the Go server
+app = Flask(__name__, static_folder=None)  # Disable Flask's static folder handling
 app.secret_key = os.environ.get("SESSION_SECRET", "your-secret-key")
 
-@app.route('/')
-def index():
-    """Render the landing page"""
-    return render_template('index.html')
+# Go server configuration
+GO_PORT = "8080"
+GO_SERVER_URL = f"http://localhost:{GO_PORT}"
 
-@app.route('/verify', methods=['POST'])
-def verify_domain():
-    """API endpoint to verify email domain"""
-    if not request.json or 'domain' not in request.json:
-        return jsonify({'error': 'Missing domain parameter'}), 400
-    
-    domain = request.json['domain'].strip()
-    
-    if not domain:
-        return jsonify({'error': 'Domain cannot be empty'}), 400
-    
-    # Run the Go program to verify the domain
+# Start the Go server
+go_process = None
+
+def start_go_server():
+    global go_process
     try:
-        # Execute the Go program with the domain as an argument
-        result = subprocess.run(['go', 'run', 'emailverifier.go', domain], 
-                               capture_output=True, text=True, timeout=15)
-        
-        if result.returncode != 0:
-            return jsonify({'error': f'Verification failed: {result.stderr}'}), 500
-        
-        # Parse the output
-        output = result.stdout.strip()
-        if not output:
-            return jsonify({'error': 'No data received from verifier'}), 500
-        
-        # Parse CSV-like output from the Go program
-        parts = output.split(',')
-        if len(parts) == 6:
-            response = {
-                'domain': parts[0],
-                'hasMX': parts[1].lower() == 'true',
-                'hasSPF': parts[2].lower() == 'true',
-                'hasDMARC': parts[3].lower() == 'true',
-                'spfRecord': parts[4],
-                'dmarcRecord': parts[5]
-            }
-            return jsonify(response)
-        else:
-            return jsonify({'error': 'Invalid response format from verifier'}), 500
-            
-    except subprocess.TimeoutExpired:
-        return jsonify({'error': 'Verification timed out'}), 504
+        print("Starting Go server...")
+        # Start the Go server as a child process with the specified port
+        go_process = subprocess.Popen(["go", "run", "main.go"], 
+                                     stdout=subprocess.PIPE, 
+                                     stderr=subprocess.PIPE,
+                                     env=dict(os.environ, GO_PORT=GO_PORT))
+        print(f"Go server started with PID: {go_process.pid}")
     except Exception as e:
-        return jsonify({'error': f'An unexpected error occurred: {str(e)}'}), 500
+        print(f"Error starting Go server: {e}")
+        go_process = None
 
-if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000, debug=True)
+def cleanup_go_server():
+    global go_process
+    if go_process:
+        print(f"Terminating Go server with PID: {go_process.pid}")
+        try:
+            go_process.terminate()
+            go_process.wait(timeout=5)
+        except:
+            go_process.kill()
+
+# Register the cleanup function to run when the app exits
+atexit.register(cleanup_go_server)
+
+# Start the Go server when the Flask app starts
+start_go_server()
+
+# Proxy all routes to the Go server
+@app.route('/', defaults={'path': ''}, methods=['GET', 'POST', 'PUT', 'DELETE', 'PATCH'])
+@app.route('/<path:path>', methods=['GET', 'POST', 'PUT', 'DELETE', 'PATCH'])
+def proxy(path):
+    try:
+        # Forward the request to the Go server
+        url = f"{GO_SERVER_URL}/{path}"
+        
+        # Copy request headers
+        headers = {key: value for key, value in request.headers if key != 'Host'}
+        
+        # Special handling for JSON content
+        json_data = None
+        if request.is_json:
+            json_data = request.get_json()
+            
+        # Make the request to the Go server
+        resp = requests.request(
+            method=request.method,
+            url=url,
+            headers=headers,
+            params=request.args,
+            json=json_data if request.is_json else None,
+            data=None if request.is_json else request.get_data(),
+            cookies=request.cookies,
+            allow_redirects=False,
+            stream=True
+        )
+        
+        # Create Flask response
+        response = Response(
+            stream_with_context(resp.iter_content(chunk_size=1024)),
+            status=resp.status_code
+        )
+        
+        # Copy response headers
+        for key, value in resp.headers.items():
+            if key.lower() not in ('content-length', 'transfer-encoding', 'content-encoding'):
+                response.headers[key] = value
+                
+        return response
+    except requests.RequestException as e:
+        return f"Error connecting to Go server: {e}", 500
